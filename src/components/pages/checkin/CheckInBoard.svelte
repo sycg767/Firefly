@@ -26,7 +26,12 @@ interface CycleBounds {
 	endDate: Date;
 	startKey: string;
 	endKey: string;
+	minDays: number;
+	fullDays: number;
+	isTransitionHalf: boolean;
+	isNaturalMonth: boolean;
 	rangeLabel: string;
+	shortTitle: string;
 	shortRangeLabel: string;
 }
 
@@ -37,12 +42,11 @@ interface CalendarCell {
 	isInCycle: boolean;
 	isToday: boolean;
 	isWeekend: boolean;
-	isCycleBoundary: boolean;
+	showMonthPrefix: boolean;
 }
 
 const LOCAL_STORAGE_KEY = "firefly_checkin_records_v1";
 const CYCLE_START_DAY = 16;
-const TARGET_DAYS = 18;
 const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
 
 function pad2(n: number): string {
@@ -63,49 +67,106 @@ function getCurrentTimeHHMM(): string {
 	return `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
 }
 
+/**
+ * 考勤周期规则：
+ * - 2026-12-15 及以前：每月 16 日 ~ 次月 15 日（14天 60%，18天全额）
+ * - 2026-12-16 ~ 2026-12-31：半月过渡核算单元（7天 60%，9天全额）
+ * - 2027-01-01 起：自然月（14天 60%，18天全额，每年核定 10 个月）
+ */
 function getCycleForDate(date: Date): {
 	cycleYear: number;
 	cycleMonth: number;
 } {
-	if (date.getDate() >= CYCLE_START_DAY) {
-		return { cycleYear: date.getFullYear(), cycleMonth: date.getMonth() };
+	const y = date.getFullYear();
+	const m = date.getMonth();
+	const d = date.getDate();
+
+	if (y >= 2027) {
+		return { cycleYear: y, cycleMonth: m };
 	}
-	const prev = new Date(date.getFullYear(), date.getMonth() - 1, 1);
+	if (y === 2026 && m === 11 && d >= CYCLE_START_DAY) {
+		return { cycleYear: 2026, cycleMonth: 11 };
+	}
+	if (d >= CYCLE_START_DAY) {
+		return { cycleYear: y, cycleMonth: m };
+	}
+	const prev = new Date(y, m - 1, 1);
 	return { cycleYear: prev.getFullYear(), cycleMonth: prev.getMonth() };
 }
 
 function getCycleBounds(cycleYear: number, cycleMonth: number): CycleBounds {
+	if (cycleYear >= 2027) {
+		const startDate = new Date(cycleYear, cycleMonth, 1);
+		const endDate = new Date(cycleYear, cycleMonth + 1, 0);
+		const m = cycleMonth + 1;
+		const endDay = endDate.getDate();
+		return {
+			cycleYear,
+			cycleMonth,
+			startDate,
+			endDate,
+			startKey: formatDateKey(startDate),
+			endKey: formatDateKey(endDate),
+			minDays: 14,
+			fullDays: 18,
+			isTransitionHalf: false,
+			isNaturalMonth: true,
+			rangeLabel: `${cycleYear}年${m}月1日 ~ ${m}月${endDay}日`,
+			shortTitle: `${m}月`,
+			shortRangeLabel: `${m}/1~${m}/${endDay}`,
+		};
+	}
+
+	if (cycleYear === 2026 && cycleMonth === 11) {
+		const startDate = new Date(2026, 11, 16);
+		const endDate = new Date(2026, 11, 31);
+		return {
+			cycleYear,
+			cycleMonth,
+			startDate,
+			endDate,
+			startKey: formatDateKey(startDate),
+			endKey: formatDateKey(endDate),
+			minDays: 7,
+			fullDays: 9,
+			isTransitionHalf: true,
+			isNaturalMonth: false,
+			rangeLabel: "2026年12月16日 ~ 12月31日",
+			shortTitle: "12月下半",
+			shortRangeLabel: "12/16~12/31",
+		};
+	}
+
 	const startDate = new Date(cycleYear, cycleMonth, CYCLE_START_DAY);
 	const endDate = new Date(cycleYear, cycleMonth + 1, CYCLE_START_DAY - 1);
-	const startKey = formatDateKey(startDate);
-	const endKey = formatDateKey(endDate);
-
 	const startY = startDate.getFullYear();
 	const startM = startDate.getMonth() + 1;
 	const endY = endDate.getFullYear();
 	const endM = endDate.getMonth() + 1;
-
-	const rangeLabel =
-		startY === endY
-			? `${startY}年${startM}月16日 ~ ${endM}月15日`
-			: `${startY}年${startM}月16日 ~ ${endY}年${endM}月15日`;
-	const shortRangeLabel = `${startM}/16~${endM}/15`;
 
 	return {
 		cycleYear,
 		cycleMonth,
 		startDate,
 		endDate,
-		startKey,
-		endKey,
-		rangeLabel,
-		shortRangeLabel,
+		startKey: formatDateKey(startDate),
+		endKey: formatDateKey(endDate),
+		minDays: 14,
+		fullDays: 18,
+		isTransitionHalf: false,
+		isNaturalMonth: false,
+		rangeLabel:
+			startY === endY
+				? `${startY}年${startM}月16日 ~ ${endM}月15日`
+				: `${startY}年${startM}月16日 ~ ${endY}年${endM}月15日`,
+		shortTitle: `${startM}月期`,
+		shortRangeLabel: `${startM}/16~${endM}/15`,
 	};
 }
 
 function createEmptyStore(): CheckInStore {
 	return {
-		targetDays: TARGET_DAYS,
+		targetDays: 18,
 		records: {},
 		updatedAt: new Date().toISOString(),
 	};
@@ -117,7 +178,7 @@ function normalizeStore(raw: unknown): CheckInStore {
 	const targetNum = Number(obj.targetDays);
 	const targetDays = Number.isFinite(targetNum)
 		? Math.min(31, Math.max(1, Math.round(targetNum)))
-		: TARGET_DAYS;
+		: 18;
 
 	const records: Record<string, CheckInEntry> = {};
 	if (obj.records && typeof obj.records === "object") {
@@ -191,10 +252,11 @@ function buildCycleCalendarCells(
 			isInCycle,
 			isToday: dateKey === todayKey,
 			isWeekend: dayOfWeek === 0 || dayOfWeek === 6,
-			isCycleBoundary:
-				dateKey === bounds.startKey ||
-				dateKey === bounds.endKey ||
-				(isInCycle && day === 1),
+			showMonthPrefix:
+				!bounds.isNaturalMonth &&
+				(dateKey === bounds.startKey ||
+					dateKey === bounds.endKey ||
+					(isInCycle && day === 1)),
 		});
 		cursor.setDate(cursor.getDate() + 1);
 	}
@@ -227,12 +289,19 @@ const cycleCount = $derived(
 		(key) => key >= cycleBounds.startKey && key <= cycleBounds.endKey,
 	).length,
 );
-const targetDays = $derived(store.targetDays || TARGET_DAYS);
-const remainingToTarget = $derived(Math.max(0, targetDays - cycleCount));
+const minDays = $derived(cycleBounds.minDays);
+const fullDays = $derived(cycleBounds.fullDays);
+const remainingToMin = $derived(Math.max(0, minDays - cycleCount));
+const remainingToFull = $derived(Math.max(0, fullDays - cycleCount));
+const isFullGoalMet = $derived(cycleCount >= fullDays);
+const isMinGoalMet = $derived(cycleCount >= minDays);
+
 const progressPercent = $derived(
-	Math.min(100, Math.round((cycleCount / Math.max(1, targetDays)) * 100)),
+	Math.min(100, Math.round((cycleCount / Math.max(1, fullDays)) * 100)),
 );
-const isCycleGoalMet = $derived(cycleCount >= targetDays);
+const minMarkerPercent = $derived(
+	Math.round((minDays / Math.max(1, fullDays)) * 100),
+);
 
 const daysLeftInCurrentCycle = $derived.by(() => {
 	if (!isViewingCurrentCycle) return 0;
@@ -257,7 +326,9 @@ const yearlyCyclesSummary = $derived.by(() => {
 		title: string;
 		shortRange: string;
 		count: number;
-		met: boolean;
+		minDays: number;
+		fullDays: number;
+		tier: "full" | "partial" | "none";
 		isCurrent: boolean;
 	}> = [];
 	for (let m = 0; m < 12; m++) {
@@ -265,12 +336,16 @@ const yearlyCyclesSummary = $derived.by(() => {
 		const count = Object.keys(store.records).filter(
 			(k) => k >= b.startKey && k <= b.endKey,
 		).length;
+		const tier =
+			count >= b.fullDays ? "full" : count >= b.minDays ? "partial" : "none";
 		list.push({
 			cycleMonth: m,
-			title: `${m + 1}月期`,
+			title: b.shortTitle,
 			shortRange: b.shortRangeLabel,
 			count,
-			met: count >= targetDays,
+			minDays: b.minDays,
+			fullDays: b.fullDays,
+			tier,
 			isCurrent:
 				viewCycleYear === currentCycle.cycleYear &&
 				m === currentCycle.cycleMonth,
@@ -278,6 +353,10 @@ const yearlyCyclesSummary = $derived.by(() => {
 	}
 	return list;
 });
+
+const yearQualifiedCount = $derived(
+	yearlyCyclesSummary.filter((c) => c.tier !== "none").length,
+);
 
 const todayRecord = $derived(store.records[todayKey]);
 
@@ -432,12 +511,17 @@ onMount(() => {
 		</div>
 	{/if}
 
-	<!-- 核心进度 + 今日打卡（一卡搞定） -->
+	<!-- 核心进度 + 今日打卡 -->
 	<div class="rounded-2xl border border-(--line-divider) bg-(--card-bg) p-5 space-y-4">
 		<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
 			<div>
-				<div class="flex items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400">
+				<div class="flex items-center gap-2 flex-wrap text-xs text-neutral-500 dark:text-neutral-400">
 					<span>{cycleBounds.rangeLabel}</span>
+					{#if cycleBounds.isTransitionHalf}
+						<span class="rounded bg-(--primary)/12 px-1.5 py-0.5 text-[11px] font-medium text-(--primary)">
+							过渡半月·标准减半
+						</span>
+					{/if}
 					{#if syncMode === "cloud"}
 						<span class="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
 							<span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
@@ -457,25 +541,29 @@ onMount(() => {
 							{cycleCount}
 						</span>
 						<span class="text-base font-medium text-neutral-500 dark:text-neutral-400">
-							/ {targetDays} 天
+							/ {fullDays} 天
 						</span>
 					</div>
 
-					{#if isCycleGoalMet}
+					{#if isFullGoalMet}
 						<span class="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-							已达标 🎉{cycleCount > targetDays ? ` (+${cycleCount - targetDays}天)` : ""}
+							全额达标 🎉{cycleCount > fullDays ? ` (+${cycleCount - fullDays}天)` : ""}
 						</span>
-					{:else if isViewingCurrentCycle && remainingToTarget > daysLeftInCurrentCycle}
+					{:else if isMinGoalMet}
+						<span class="text-xs font-semibold text-(--primary)">
+							已达 60% 档 · 再打 {remainingToFull} 天全额{isViewingCurrentCycle ? `（余 ${daysLeftInCurrentCycle} 天）` : ""}
+						</span>
+					{:else if isViewingCurrentCycle && remainingToMin > daysLeftInCurrentCycle}
 						<span class="text-xs font-semibold text-red-500">
-							还差 {remainingToTarget} 天（本周期仅剩 {daysLeftInCurrentCycle} 天）
+							距 60% 档（{minDays}天）还差 {remainingToMin} 天 · 本期仅剩 {daysLeftInCurrentCycle} 天
 						</span>
 					{:else if isViewingCurrentCycle}
-						<span class="text-xs font-medium text-(--primary)">
-							还差 {remainingToTarget} 天 · 本周期余 {daysLeftInCurrentCycle} 天
+						<span class="text-xs font-medium text-neutral-600 dark:text-neutral-300">
+							距 60% 档（{minDays}天）差 {remainingToMin} 天 · 距全额差 {remainingToFull} 天（余 {daysLeftInCurrentCycle} 天）
 						</span>
 					{:else}
 						<span class="text-xs text-neutral-500">
-							差 {remainingToTarget} 天未达标
+							未达标（距 60% 档差 {remainingToMin} 天）
 						</span>
 					{/if}
 				</div>
@@ -499,12 +587,22 @@ onMount(() => {
 			</button>
 		</div>
 
-		<div class="h-2.5 w-full overflow-hidden rounded-full bg-neutral-200 dark:bg-neutral-800">
+		<!-- 进度条（含 60% 档刻度线） -->
+		<div class="relative h-2.5 w-full overflow-hidden rounded-full bg-neutral-200 dark:bg-neutral-800">
 			<div
 				class={`h-full rounded-full transition-all duration-500 ${
-					isCycleGoalMet ? "bg-emerald-500" : "bg-(--primary)"
+					isFullGoalMet
+						? "bg-emerald-500"
+						: isMinGoalMet
+							? "bg-(--primary)"
+							: "bg-amber-500/85"
 				}`}
 				style={`width: ${progressPercent}%`}
+			></div>
+			<div
+				title={`60% 档线：${minDays} 天`}
+				class="absolute top-0 bottom-0 w-0.5 bg-white/80 dark:bg-neutral-900/70"
+				style={`left: ${minMarkerPercent}%`}
 			></div>
 		</div>
 
@@ -583,7 +681,7 @@ onMount(() => {
 					} ${cell.isToday ? "ring-2 ring-(--primary) ring-offset-1 ring-offset-(--card-bg)" : ""}`}
 				>
 					<span class={`text-xs sm:text-sm font-semibold leading-none ${cell.isToday ? "text-(--primary)" : ""}`}>
-						{cell.isCycleBoundary ? `${cell.month}/${cell.day}` : cell.day}
+						{cell.showMonthPrefix ? `${cell.month}/${cell.day}` : cell.day}
 					</span>
 					{#if entry && cell.isInCycle}
 						<span class="text-[10px] font-bold leading-none text-(--primary)">✓</span>
@@ -608,7 +706,34 @@ onMount(() => {
 	</div>
 
 	{#if showHistory}
-		<div class="rounded-2xl border border-(--line-divider) bg-(--card-bg) p-4">
+		<div class="rounded-2xl border border-(--line-divider) bg-(--card-bg) p-4 space-y-3">
+			<div class="flex items-center justify-between text-xs text-neutral-500 dark:text-neutral-400">
+				<div class="flex items-center gap-2">
+					<button
+						type="button"
+						onclick={() => (viewCycleYear -= 1)}
+						class="h-6 w-6 rounded border border-(--line-divider) hover:border-(--primary) hover:text-(--primary) cursor-pointer"
+					>
+						‹
+					</button>
+					<span class="font-semibold text-neutral-800 dark:text-neutral-200">
+						{viewCycleYear} 年
+					</span>
+					<button
+						type="button"
+						onclick={() => (viewCycleYear += 1)}
+						class="h-6 w-6 rounded border border-(--line-divider) hover:border-(--primary) hover:text-(--primary) cursor-pointer"
+					>
+						›
+					</button>
+				</div>
+				<span>
+					{viewCycleYear >= 2027
+						? `已达标 ${yearQualifiedCount} / 10 个月`
+						: `已达标 ${yearQualifiedCount} 期`}
+				</span>
+			</div>
+
 			<div class="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2">
 				{#each yearlyCyclesSummary as item}
 					<button
@@ -617,20 +742,24 @@ onMount(() => {
 						class={`rounded-xl border p-2 text-left transition cursor-pointer ${
 							item.cycleMonth === viewCycleMonth
 								? "border-(--primary) bg-(--primary)/10"
-								: item.met
+								: item.tier === "full"
 									? "border-emerald-500/35 bg-emerald-500/8"
-									: "border-(--line-divider) hover:border-(--primary)/40"
+									: item.tier === "partial"
+										? "border-(--primary)/35 bg-(--primary)/6"
+										: "border-(--line-divider) hover:border-(--primary)/40"
 						}`}
 					>
 						<div class="flex items-center justify-between text-xs">
 							<span class="font-medium text-neutral-800 dark:text-neutral-200">{item.title}</span>
-							{#if item.met}
+							{#if item.tier === "full"}
 								<span class="text-emerald-600 dark:text-emerald-400 font-bold">✓</span>
+							{:else if item.tier === "partial"}
+								<span class="text-[10px] font-semibold text-(--primary)">60%</span>
 							{/if}
 						</div>
 						<div class="text-[10px] text-neutral-400">{item.shortRange}</div>
 						<div class="mt-0.5 text-sm font-bold text-neutral-900 dark:text-neutral-100">
-							{item.count}<span class="text-[11px] font-normal text-neutral-400">/{targetDays}</span>
+							{item.count}<span class="text-[11px] font-normal text-neutral-400">/{item.fullDays}</span>
 						</div>
 					</button>
 				{/each}
